@@ -328,6 +328,98 @@ The project uses FFmpeg reconnect options for HTTP audio streams and supervises 
 
 Discord voice uses a negotiated voice protocol and encryption. If a bot logs in but cannot establish or maintain voice, inspect the voice websocket and DAVE-related errors in the logs. Keep the installed `discord.py[voice]` and `davey` dependencies compatible; do not randomly replace DAVE, Opus, or FFmpeg versions on a working server. The tested deployment used `discord.py 2.7.1` with `davey 0.1.7`.
 
+### The actual silent-audio diagnosis and fix we worked through
+
+This is the important distinction we found while bringing the four station bots online: **a bot can join a Discord voice channel and FFmpeg can be running while Discord still receives no audible audio.** We initially had all four bots connected, with FFmpeg processes reading their station streams, but no sound was heard.
+
+1. **Confirm the symptom in Discord.** We checked the bots while they were in their voice channels. A successful login or a visible voice connection was not enough to call playback fixed; we tested whether a listener could actually hear the stream.
+
+2. **Check the service and per-station FFmpeg processes.** We used:
+
+   ```bash
+   systemctl is-active discord-radio.service
+   sudo systemctl status discord-radio.service --no-pager
+   sudo journalctl -u discord-radio.service -n 100 --no-pager
+   ```
+
+   The service was active and FFmpeg processes existed for the main station and the HD station bots. This showed that the service had launched the stream processes, but it did not prove Discord voice encryption and audio delivery were working.
+
+3. **Inspect the voice/DAVE diagnostics instead of repeatedly restarting.** We filtered the logs for voice connection, DAVE, Opus, playback, and errors:
+
+   ```bash
+   sudo journalctl -u discord-radio.service --since "2 minutes ago" --no-pager -l | grep -Ei 'DAVE|voice|opus|FFmpeg|playback|connected|error|exception|traceback'
+   ```
+
+   In the silent state, the diagnostic output showed that DAVE sessions existed but were not ready to encrypt: `session_ready=False`, `session_can_encrypt=False`, and `connection_can_encrypt=False`. That explained why seeing a connected bot and a running FFmpeg process did not mean audio could be delivered through Discord's voice connection.
+
+4. **Check the installed voice-library versions.** We inspected the actual virtual environment rather than relying on the system Python:
+
+   ```bash
+   cd ~/discord-radio
+   ./venv/bin/python - <<'PY'
+   import discord
+   import importlib.metadata as metadata
+
+   print("discord.py:", discord.__version__)
+   print("davey:", metadata.version("davey"))
+   print("Opus loaded:", discord.opus.is_loaded())
+   PY
+   ```
+
+   During the investigation, the environment had discord.py `2.7.1` and davey `0.2.0`. The working combination we settled on was discord.py `2.7.1` with davey `0.1.7`. The dependency range in this repository intentionally keeps davey below `0.2`; do not upgrade it to `0.2.0` for this tested setup.
+
+5. **Use the compatible DAVE dependency.** In the project's virtual environment, the version used for the working deployment is installed with:
+
+   ```bash
+   cd ~/discord-radio
+   ./venv/bin/python -m pip install --force-reinstall "discord.py[voice]==2.7.1" "davey==0.1.7"
+   ./venv/bin/python -m pip check
+   ```
+
+   `pip check` should finish without reporting broken requirements. Do not run a package upgrade that replaces the tested DAVE version with `0.2.0`.
+
+6. **Verify Opus is loaded by the bot.** The bot source explicitly loads the system Opus library before starting:
+
+   ```python
+   discord.opus.load_opus("libopus.so.0")
+   if not discord.opus.is_loaded():
+       raise RuntimeError("Opus is required for PCM Discord voice playback but could not be loaded.")
+   ```
+
+   It also logs `Opus audio encoder loaded.` at startup. The tested host had FFmpeg installed and libopus `1.4` available as `libopus.so.0`.
+
+7. **Verify the audio source and playback path.** The bot uses FFmpeg to read the station's HTTP stream as PCM, wraps it in a Discord volume transformer, and sends it to the voice client. The relevant implementation uses:
+
+   ```python
+   FFMPEG_OPTIONS = {
+       "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+       "options": "-vn",
+   }
+
+   pcm_source = discord.FFmpegPCMAudio(self.stream_url, **FFMPEG_OPTIONS)
+   source = discord.PCMVolumeTransformer(
+       pcm_source,
+       volume=self.guild_volumes.get(guild_id, 1.0),
+   )
+   voice_client.play(source, after=after_playback)
+   ```
+
+   The playback callback logs errors and schedules a stream restart after a short delay if the voice connection remains active. The connection supervisor checks voice connections periodically.
+
+8. **Restart the service only after the compatible packages and code are in place.** We restarted the systemd service so all station bot processes loaded the corrected environment:
+
+   ```bash
+   sudo systemctl restart discord-radio.service
+   systemctl is-active discord-radio.service
+   sudo journalctl -u discord-radio.service --since "2 minutes ago" --no-pager -l | grep -Ei 'Opus|Synced|Connected in guild|playback started|Playback error|DAVE|voice|error|exception'
+   ```
+
+   A service restart affects every bot managed by this one service. Check the output for successful login, slash-command sync, voice connection, and `Radio stream playback started` for each bot.
+
+9. **Perform the final real-world audio test.** We confirmed the station bots were connected and actually heard the audio playing in the Discord voice channels. This final listening test was the proof of success; process status and `/status` alone are not enough.
+
+The successful deployment had four station bots running: 91.3 Ayclt FM, HD2, HD3, and HD4. If you repeat this procedure on another host, treat the exact versions above as the known-working combination from this deployment, not a guarantee that unrelated future library releases will behave the same way.
+
 ## 7. Start the systemd service
 
 The installer has already created the systemd unit. After you have configured and manually tested your bots, enable the service and start it:
