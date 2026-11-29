@@ -187,6 +187,68 @@ Stop the manual test with **Ctrl+C** before installing the system service.
 
 A successful bot login does not by itself mean audio is reaching a Discord voice channel. The voice connection, Discord's current voice protocol, Opus encoding, FFmpeg, and the radio stream must all work together.
 
+### Reproducing the working audio setup (Ubuntu/Raspberry Pi)
+
+This is the end-to-end order used to bring the station bots online and confirm that Discord voice audio works. Complete the steps in order; do not begin by repeatedly restarting the service.
+
+1. **Install the system audio libraries and tools.** The project installer normally does this for you. If you need to verify/install them manually:
+
+   ```bash
+   sudo apt update
+   sudo apt install -y ffmpeg libopus0 python3 python3-venv python3-dev build-essential
+   ffmpeg -version
+   ldconfig -p | grep libopus
+   ```
+
+2. **Install the bot project and Python dependencies.** Follow Sections 3 and 4 above, then use the tested voice-library versions from the working deployment:
+
+   ```bash
+   cd ~/discord-radio
+   ./venv/bin/python -m pip install "discord.py[voice]==2.7.1" "davey==0.1.7"
+   ```
+
+   The project also requires the packages in `requirements.txt`. The tested combination was discord.py `2.7.1`, davey `0.1.7`, and system libopus `1.4`. Keep these voice dependencies compatible; do not upgrade them just to troubleshoot a different problem.
+
+3. **Create each Discord bot and configure its station.** Create a separate Discord application/token for each bot, invite it with the `bot` and `applications.commands` scopes, and grant View Channel, Connect, and Speak. Run `./venv/bin/python configure.py`, then add the correct numeric `channel_id` to every bot object in `bots.json`. Keep tokens and stream URLs private.
+
+4. **Test each station's source stream before involving Discord.** Run this on the bot host, replacing the placeholder with that station's own `stream_url`:
+
+   ```bash
+   ffmpeg -hide_banner -i "YOUR_STREAM_URL" -t 10 -f null -
+   ```
+
+   FFmpeg should open the stream and process the 10-second test. If it cannot, fix the stream URL, network access, or radio source first. This test does not test Discord voice.
+
+5. **Confirm that Python can load Opus.** The bot needs Opus to encode PCM audio for Discord. Run:
+
+   ```bash
+   cd ~/discord-radio
+   ./venv/bin/python -c "import discord; discord.opus.load_opus('libopus.so.0'); print('discord.py:', discord.__version__); print('Opus loaded:', discord.opus.is_loaded())"
+   ```
+
+   The final line should say `Opus loaded: True`. If loading fails, check that `libopus0` is installed and that `ldconfig -p | grep libopus` lists the library.
+
+6. **Run the bots in the foreground for the first voice test.** Start the program and watch its output:
+
+   ```bash
+   cd ~/discord-radio
+   ./venv/bin/python main.py
+   ```
+
+   For each bot, look for the Opus-loaded message, successful login, slash-command sync, connection to the configured voice channel, and `Radio stream playback started`. If a bot logs in but voice fails, inspect the DAVE/voice websocket error before changing packages. Stop the foreground test with Ctrl+C when finished.
+
+7. **Enable the system service and verify all bots.** Once the foreground test succeeds:
+
+   ```bash
+   sudo systemctl enable --now discord-radio.service
+   sudo systemctl status discord-radio.service --no-pager
+   sudo journalctl -u discord-radio.service -n 100 --no-pager
+   ```
+
+8. **Test actual sound in Discord.** Confirm the bot is in the expected voice channel, run `/status`, and listen from a Discord client. If it is connected but not playing, try `/play` once. In an additional server, join the target voice channel and run `/join`. Ask another listener to test if the bot reports playing but you hear silence.
+
+If any step fails, stop at that step and use the troubleshooting procedure below. A successful source-stream test, an Opus-loaded message, and a Discord voice connection are separate checks; all three must pass for listeners to hear audio.
+
 ### A. Configure the voice channel ID
 
 Each bot entry must include a numeric `channel_id`. This is the ID of the Discord voice channel where that bot should automatically connect after startup.
@@ -225,7 +287,7 @@ The project uses `discord.py[voice]` for Discord voice support and `davey` for D
 These are the versions from the tested deployment, not a promise that every operating system ships the same versions. Check the versions actually installed in your virtual environment:
 
 ```bash
-./venv/bin/python -c "import discord, importlib.metadata as m; print('discord.py:', discord.__version__); print('davey:', m.version('davey'))"
+./venv/bin/python -c "import discord, importlib.metadata as m; print('discord.py:', discord.__version__); print('davey:', m.version('davey')); discord.opus.load_opus('libopus.so.0'); print('Opus loaded:', discord.opus.is_loaded())"
 ```
 
 ### C. Start and verify the voice connection
@@ -368,7 +430,7 @@ Run:
 ffmpeg -version
 ldconfig -p | grep libopus
 cd ~/discord-radio
-./venv/bin/python -c "import discord, importlib.metadata as m; print('discord.py:', discord.__version__); print('davey:', m.version('davey')); print('Opus loaded:', discord.opus.is_loaded())"
+./venv/bin/python -c "import discord, importlib.metadata as m; print('discord.py:', discord.__version__); print('davey:', m.version('davey')); discord.opus.load_opus('libopus.so.0'); print('Opus loaded:', discord.opus.is_loaded())"
 ```
 
 Confirm that FFmpeg and `libopus.so.0` are installed and that the Python check reports the expected packages and `Opus loaded: True`. The deployment tested for this project used discord.py `2.7.1`, davey `0.1.7`, and libopus `1.4`. Do not randomly upgrade or replace working voice dependencies.
