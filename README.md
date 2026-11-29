@@ -56,7 +56,7 @@ Repeat these steps for every station/bot. Never publish bot tokens or paste them
 
 ## 2. Choose where the radio plays
 
-The bot does not have a preset home server or voice channel. After inviting it to a Discord server, join the voice channel where you want the station to play and run `/join`. Each server chooses its own voice channel independently.
+On startup, the bot automatically connects to the voice channel identified by its configured `channel_id` in the server where that channel exists. In any additional Discord server, invite the bot, join the voice channel where you want the station to play, and run `/join`. Each server can have its own voice connection.
 
 ## 3. Install the project
 
@@ -168,7 +168,7 @@ cd ~/discord-radio
 ./venv/bin/python main.py
 ```
 
-Check the terminal for each bot logging in. Bots remain out of voice until a server member joins a voice channel and runs `/join`. Test the slash commands in Discord:
+Check the terminal for each bot logging in and connecting to its configured `channel_id`. In additional servers, join the desired voice channel and run `/join`. Test the slash commands in Discord:
 
 - `/join` — join the voice channel you are currently in and start the configured radio stream. Use this in each additional server.
 - `/leave` — leave the voice channel in this server (Manage Server permission required).
@@ -330,17 +330,105 @@ sudo systemctl start discord-radio.service
 - Grant **View Channel**, **Connect**, and **Speak** permissions.
 - Check logs for channel lookup failures or Discord voice connection errors.
 
-### Bot joins voice but no audio is heard
-1. Run `/status` and confirm it reports connected and playing.
-2. Check that the configured stream URL is a direct, working audio listener URL, not a station webpage.
-3. Verify FFmpeg and Opus are installed (`ffmpeg -version` and `ldconfig -p | grep libopus`).
-4. Check logs for FFmpeg, playback, Opus, DAVE, or voice websocket errors.
-5. Check Discord client output device, user volume, and whether the bot is server-muted or deafened.
+### Step-by-step: no audio is playing
 
-### Only one station bot has stopped playing
-- Compare its `stream_url` and logs with a bot that is still working.
-- Check whether that station's stream endpoint is online.
-- Check that bot's `/status` response before restarting the shared service.
+Work through these checks in order. They help identify whether the problem is the radio stream, FFmpeg, the bot's Discord voice connection, or the listener's Discord client. **Do not restart the shared service as the first step**; that interrupts every bot managed by it.
+
+#### Step 1 — Check the bot in Discord
+
+Run `/status` in the server where the station should be playing.
+
+- **Disconnected:** go to Step 5.
+- **Connected, but not playing:** run `/play` once. If it still does not play, continue to Step 2.
+- **Connected and playing, but silent:** continue to Step 2.
+
+Remember: `/status` reports the bot's connection and playback state. It cannot confirm that audio is actually reaching a listener's speakers.
+
+#### Step 2 — Test the radio stream with FFmpeg
+
+On the Ubuntu/Linux host, test the affected station's direct audio stream URL:
+
+```bash
+ffmpeg -hide_banner -i "YOUR_STREAM_URL" -t 10 -f null -
+```
+
+Replace `YOUR_STREAM_URL` with that station's configured `stream_url`. Keep the URL private; do not paste credential-bearing or private stream URLs into public issues or chat.
+
+- If FFmpeg reads audio and processes the 10-second test, the source stream is reachable from the bot host.
+- If FFmpeg reports a connection, HTTP, timeout, or input error, check the station URL and whether the radio stream is online.
+- If FFmpeg cannot be found, install it with `sudo apt install -y ffmpeg`.
+
+A successful FFmpeg test checks the source stream only; it does not test Discord voice playback.
+
+#### Step 3 — Check FFmpeg, Opus, and Python dependencies
+
+Run:
+
+```bash
+ffmpeg -version
+ldconfig -p | grep libopus
+cd ~/discord-radio
+./venv/bin/python -c "import discord, importlib.metadata as m; print('discord.py:', discord.__version__); print('davey:', m.version('davey')); print('Opus loaded:', discord.opus.is_loaded())"
+```
+
+Confirm that FFmpeg and `libopus.so.0` are installed and that the Python check reports the expected packages and `Opus loaded: True`. The deployment tested for this project used discord.py `2.7.1`, davey `0.1.7`, and libopus `1.4`. Do not randomly upgrade or replace working voice dependencies.
+
+#### Step 4 — Read the service logs for the actual failure
+
+Run:
+
+```bash
+sudo journalctl -u discord-radio.service -n 150 --no-pager
+```
+
+Look around the time the audio stopped. Check for:
+
+- FFmpeg input, HTTP, timeout, or broken-pipe errors.
+- `Playback error` or stream restart messages.
+- Opus loading errors.
+- DAVE or voice websocket negotiation/encryption errors.
+- Discord voice connection failures or repeated disconnects.
+
+A broken-pipe message during a service shutdown/restart can be caused by the old FFmpeg process being stopped; by itself, it does not prove the live stream is broken.
+
+#### Step 5 — If the bot is disconnected
+
+1. Confirm the bot is still in the Discord server.
+2. Confirm its configured `channel_id` is the correct numeric voice-channel ID.
+3. Confirm it has **View Channel**, **Connect**, and **Speak** permissions in that channel.
+4. If joining from an additional server, join the target voice channel and run `/join`.
+5. Check the logs again for channel lookup, permissions, DAVE, or voice connection errors.
+
+#### Step 6 — If the bot says it is playing but listeners hear silence
+
+1. Check that the listener is connected to the same voice channel as the bot.
+2. Check the Discord output device and the device's system volume.
+3. Check the user's Discord output volume and make sure the bot is not server-muted or deafened.
+4. Ask another listener to test. If another listener hears audio, the issue is likely local to the first listener's Discord client or device.
+5. If nobody hears audio, compare the FFmpeg test and service logs from Steps 2–4.
+
+### If only one station bot has stopped playing
+
+1. Run `/status` for the affected bot.
+2. Test only that station's `stream_url` using Step 2.
+3. Compare its logs and stream endpoint with a station bot that is still working.
+4. Check that station's AzuraCast/stream source and its individual configuration.
+5. Avoid restarting the shared service unless the evidence points to a process-wide problem.
+
+### If all station bots have stopped playing
+
+1. Check the service: `sudo systemctl status discord-radio.service --no-pager`.
+2. Read the service logs using Step 4.
+3. Check host network connectivity and whether the radio stream host is reachable.
+4. Check whether FFmpeg, Opus, or Python dependencies were recently changed.
+5. If the service is failed or a process-wide fault is confirmed, restart only after reviewing the logs:
+
+```bash
+sudo systemctl restart discord-radio.service
+sudo systemctl status discord-radio.service --no-pager
+```
+
+This restarts **all** configured bots managed by the service. Afterward, verify each bot with `/status` and confirm that audio is audible in Discord.
 
 ### Now-playing does not update
 - Verify the API URL is reachable and returns an AzuraCast-compatible `now_playing.song` object. Audio playback can still work when metadata lookup fails.
