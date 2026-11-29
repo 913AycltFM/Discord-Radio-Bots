@@ -22,7 +22,7 @@ The project is designed for Linux servers, including Raspberry Pi and Ubuntu Ser
 
 ## How it works
 
-Each object in `bots.json` starts one independent public Discord radio bot. It stays disconnected from voice channels after startup. Invite it to any Discord server, join the voice channel where you want the station to play, and run `/join`. The bot can serve multiple Discord servers at the same time, with a separate voice connection and independent pause, volume, and leave controls in each server.
+Each object in `bots.json` starts one independent public Discord radio bot. On startup, the bot connects to the voice channel identified by its configured `channel_id`. In another Discord server, invite the bot, join the voice channel where you want the station to play, and run `/join`. The bot can serve multiple Discord servers at the same time, with a separate voice connection and independent pause, volume, and leave controls in each server. The configured `channel_id` is the channel used for automatic connection after startup.
 
 You can configure different stations from the same radio host or stations from different providers. The application does not require AzuraCast specifically for audio playback; the stream URL must be directly playable by FFmpeg. The now-playing endpoint must return the AzuraCast-compatible JSON structure used by this project.
 
@@ -96,7 +96,7 @@ cd ~/discord-radio
 nano bots.json
 ```
 
-The repository includes a public `bots.json` starter template containing fake placeholder values. Run the wizard to replace those placeholders with your private station configuration:
+The repository includes a public `bots.json` starter template containing fake placeholder values. Run the wizard to enter your private station configuration. **After the wizard finishes, you must add the numeric `channel_id` to each bot entry manually** (the current wizard does not prompt for this field).
 
 | Field | Value |
 | --- | --- |
@@ -114,7 +114,8 @@ Example entry:
   "token": "PASTE_YOUR_DISCORD_BOT_TOKEN",
   "stream_url": "https://radio.example.com/listen/station/discord",
   "nowplaying_url": "https://radio.example.com/api/nowplaying/station",
-  "status_text": "Live radio"
+  "status_text": "Live radio",
+  "channel_id": 123456789012345678
 }
 ```
 
@@ -127,14 +128,16 @@ To add more stations, copy the complete object, add a comma between objects, and
     "token": "BOT_TOKEN_ONE",
     "stream_url": "https://radio.example.com/listen/one/discord",
     "nowplaying_url": "https://radio.example.com/api/nowplaying/one",
-    "status_text": "Station One"
+    "status_text": "Station One",
+    "channel_id": 123456789012345678
   },
   {
     "name": "Station Two",
     "token": "BOT_TOKEN_TWO",
     "stream_url": "https://radio.example.com/listen/two/discord",
     "nowplaying_url": "https://radio.example.com/api/nowplaying/two",
-    "status_text": "Station Two"
+    "status_text": "Station Two",
+    "channel_id": 234567890123456789
   }
 ]
 ```
@@ -180,7 +183,90 @@ Check the terminal for each bot logging in. Bots remain out of voice until a ser
 
 Stop the manual test with **Ctrl+C** before installing the system service.
 
-## 6. Start the systemd service
+## 6. Set up and verify Discord voice audio
+
+A successful bot login does not by itself mean audio is reaching a Discord voice channel. The voice connection, Discord's current voice protocol, Opus encoding, FFmpeg, and the radio stream must all work together.
+
+### A. Configure the voice channel ID
+
+Each bot entry must include a numeric `channel_id`. This is the ID of the Discord voice channel where that bot should automatically connect after startup.
+
+1. In Discord, enable **User Settings → Advanced → Developer Mode**.
+2. Right-click (or long-press) the target voice channel and choose **Copy Channel ID**.
+3. Add the ID as a number (not a quoted string) to that bot's object in `bots.json`:
+
+```json
+"channel_id": 123456789012345678
+```
+
+Use the correct channel ID for each bot. The bot also needs access to that channel with **View Channel**, **Connect**, and **Speak** permissions.
+
+### B. Install and verify the audio components
+
+The project installer installs FFmpeg and the system Opus library, then installs the Python dependencies from `requirements.txt`:
+
+```bash
+sudo apt update
+sudo apt install -y ffmpeg libopus0
+ffmpeg -version
+ldconfig -p | grep libopus
+```
+
+The Python bot loads `libopus.so.0` at startup. It logs **Opus audio encoder loaded** when successful and stops with an error if the library cannot be loaded.
+
+The project uses `discord.py[voice]` for Discord voice support and `davey` for Discord's DAVE voice-encryption protocol compatibility. The working deployment we validated used:
+
+| Component | Validated version |
+|---|---:|
+| discord.py | `2.7.1` |
+| davey | `0.1.7` |
+| libopus | `1.4` |
+
+These are the versions from the tested deployment, not a promise that every operating system ships the same versions. Check the versions actually installed in your virtual environment:
+
+```bash
+./venv/bin/python -c "import discord, importlib.metadata as m; print('discord.py:', discord.__version__); print('davey:', m.version('davey'))"
+```
+
+### C. Start and verify the voice connection
+
+Start the bot service after the configuration and dependencies are ready:
+
+```bash
+sudo systemctl enable --now discord-radio.service
+sudo systemctl status discord-radio.service --no-pager
+```
+
+Inspect the startup and voice logs:
+
+```bash
+sudo journalctl -u discord-radio.service -n 100 --no-pager
+```
+
+Look for messages showing:
+- **Opus audio encoder loaded**
+- The bot logged in successfully.
+- Slash commands synced.
+- The bot connected to the configured voice channel.
+- **Radio stream playback started**
+
+The project uses FFmpeg reconnect options for HTTP audio streams and supervises voice connections, checking them periodically. If playback ends or errors, it attempts to restart the stream.
+
+### D. Test from Discord
+
+1. Confirm the bot appears in the intended voice channel.
+2. Run `/status` in that server. It should report **Voice: connected; stream: playing**.
+3. Run `/nowplaying` to check the metadata response.
+4. Listen from a Discord client and verify that audio is actually audible.
+5. In another server, join the desired voice channel and run `/join` to start that bot there too.
+
+**Important:** `/status` reports the bot's connection and playback state; it cannot confirm that a listener's device is outputting sound. Check Discord's output device, server mute state, and client volume if the bot reports playback but you hear nothing.
+
+### E. DAVE and voice protocol troubleshooting
+
+Discord voice uses a negotiated voice protocol and encryption. If a bot logs in but cannot establish or maintain voice, inspect the voice websocket and DAVE-related errors in the logs. Keep the installed `discord.py[voice]` and `davey` dependencies compatible; do not randomly replace DAVE, Opus, or FFmpeg versions on a working server. The tested deployment used `discord.py 2.7.1` with `davey 0.1.7`.
+
+## 7. Start the systemd service
 
 The installer has already created the systemd unit. After you have configured and manually tested your bots, enable the service and start it:
 
@@ -199,7 +285,7 @@ From the project directory, run:
 
 The updater fetches the latest `main` branch, installs the Python packages listed in `requirements.txt`, and checks the Python files for syntax errors. It refuses to proceed if Git detects tracked local changes. **Important:** `bots.json` is a tracked starter-template file, so editing it with real credentials makes it a tracked local change and the updater will stop rather than update. Before updating, make a secure backup of `bots.json`, restore the repository copy with `git restore bots.json`, run `./update.sh`, then restore your private configuration from the backup and run `chmod 600 bots.json`. Never upload or commit the backup. If the service was already running, the updater restarts it after a successful update; if it was stopped, it leaves it stopped.
 
-## 7. Service commands
+## 8. Service commands
 
 Check service status:
 
@@ -231,15 +317,49 @@ Start all bots:
 sudo systemctl start discord-radio.service
 ```
 
-## Troubleshooting
+## 9. Troubleshooting
 
-- **Bot does not log in:** check its token and confirm the bot has been added to your server.
-- **Bot does not join voice:** join a voice channel in the server and run `/join`; confirm the bot has View Channel, Connect, and Speak permissions.
-- **Bot joins but has no audio:** verify Connect and Speak permissions, confirm the stream URL is directly playable, and check that FFmpeg is installed.
-- **Now-playing does not update:** verify the API URL is reachable and returns an AzuraCast-compatible `now_playing.song` object.
-- **Voice-channel status does not update:** grant Manage Channels permission. Audio playback can work without this permission.
-- **Slash commands are missing:** check the bot invite scopes and allow time for Discord to publish newly synced global commands.
-- **A token was exposed:** reset it in the Discord Developer Portal and update your private `bots.json`.
+### Bot does not log in
+- Check the bot token in the private `bots.json`.
+- Confirm the bot was invited to the Discord server.
+- Review the service logs for authentication or configuration errors.
+
+### Bot does not join its configured voice channel
+- Confirm `channel_id` is present in that bot's configuration and is a numeric channel ID.
+- Confirm the channel belongs to a server where the bot is installed.
+- Grant **View Channel**, **Connect**, and **Speak** permissions.
+- Check logs for channel lookup failures or Discord voice connection errors.
+
+### Bot joins voice but no audio is heard
+1. Run `/status` and confirm it reports connected and playing.
+2. Check that the configured stream URL is a direct, working audio listener URL, not a station webpage.
+3. Verify FFmpeg and Opus are installed (`ffmpeg -version` and `ldconfig -p | grep libopus`).
+4. Check logs for FFmpeg, playback, Opus, DAVE, or voice websocket errors.
+5. Check Discord client output device, user volume, and whether the bot is server-muted or deafened.
+
+### Only one station bot has stopped playing
+- Compare its `stream_url` and logs with a bot that is still working.
+- Check whether that station's stream endpoint is online.
+- Check that bot's `/status` response before restarting the shared service.
+
+### Now-playing does not update
+- Verify the API URL is reachable and returns an AzuraCast-compatible `now_playing.song` object. Audio playback can still work when metadata lookup fails.
+
+### Voice-channel status does not update
+- Grant **Manage Channels** permission. Audio playback can work without this permission.
+
+### Slash commands are missing
+- Check the bot invite scopes (`bot` and `applications.commands`) and allow time for Discord to publish newly synced global commands.
+
+### Review logs before restarting
+```bash
+sudo journalctl -u discord-radio.service -n 100 --no-pager
+```
+
+Restarting `discord-radio.service` interrupts every bot managed by that service. Restart only after checking the affected bot and its stream.
+
+### A token was exposed
+- Reset it in the Discord Developer Portal and update your private `bots.json`.
 
 ## Security
 
